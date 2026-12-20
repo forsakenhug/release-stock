@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -63,3 +64,34 @@ class Cli(unittest.TestCase):
                                capture_output=True, text=True, timeout=10)
             self.assertEqual(p.returncode, 1)
             self.assertIn("missing-asset", p.stdout)
+
+    def test_staged_file_detects_mixed_build_with_same_size_and_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            local = Path(d) / "staged package.zip"
+            local.write_bytes(b"new")
+            asset = self.asset(size=3)
+            asset["digest"] = "sha256:" + sha256(b"old").hexdigest()
+            release = self.release([asset], draft=False)
+            self.assertEqual(self.call(release).returncode, 0)
+            options = ("--staged-file", f"tool.zip={local}")
+            bad = self.call(release, *options)
+            self.assertEqual(bad.returncode, 1, bad.stderr)
+            self.assertEqual(json.loads(bad.stdout)["findings"][0]["issue"], "asset-digest-mismatch")
+            asset["digest"] = "sha256:" + sha256(b"new").hexdigest()
+            good = self.call(release, *options)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(json.loads(good.stdout)["ready"][0]["digest"], asset["digest"])
+            for invalid in (None, "", "sha512:123", "sha256:nope"):
+                with self.subTest(digest=invalid):
+                    asset["digest"] = invalid
+                    missing = self.call(release, *options)
+                    self.assertEqual(missing.returncode, 1, missing.stderr)
+                    self.assertEqual(json.loads(missing.stdout)["findings"][0]["issue"], "asset-digest-unavailable")
+
+    def test_staged_set_must_cover_all_expected_names(self):
+        release = self.release([self.asset()])
+        for mappings in (("tool.zip=unused", "--expect", "other.zip"),
+                         ("other.zip=unused",), ("tool.zip",),
+                         ("tool.zip=one", "--staged-file", "tool.zip=two")):
+            with self.subTest(mappings=mappings):
+                self.assertEqual(self.call(release, "--staged-file", *mappings).returncode, 2)

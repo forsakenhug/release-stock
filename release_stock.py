@@ -1,10 +1,12 @@
 """Check expected GitHub Release files using a read-only metadata snapshot."""
 import argparse
+from hashlib import sha256
 import json
+import re
 import sys
 
 
-def check(release, tag, expected, require_draft=False):
+def check(release, tag, expected, require_draft=False, staged=None):
     if (not isinstance(release, dict) or type(release.get("draft")) is not bool
             or not isinstance(release.get("tag_name"), str)
             or not isinstance(release.get("assets"), list)):
@@ -35,7 +37,23 @@ def check(release, tag, expected, require_draft=False):
         elif asset["size"] == 0:
             findings.append({"issue": "empty-asset", "name": name})
         else:
-            ready.append({"name": name, "size": asset["size"]})
+            item = {"name": name, "size": asset["size"]}
+            if staged is not None:
+                digest = asset.get("digest")
+                if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                    findings.append({"issue": "asset-digest-unavailable", "name": name})
+                    continue
+                with open(staged[name], "rb") as stream:
+                    local = sha256()
+                    size = 0
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        local.update(chunk)
+                        size += len(chunk)
+                if size != asset["size"] or f"sha256:{local.hexdigest()}" != digest:
+                    findings.append({"issue": "asset-digest-mismatch", "name": name})
+                    continue
+                item["digest"] = digest
+            ready.append(item)
     return {"tag": release["tag_name"], "status": "draft" if release["draft"] else "published",
             "ready": ready, "findings": findings}
 
@@ -46,17 +64,28 @@ def main():
     p.add_argument("--tag", required=True, help="exact expected tag")
     p.add_argument("--expect", action="append", required=True, help="exact expected asset name; repeatable")
     p.add_argument("--require-draft", action="store_true", help="fail if the release is already public")
+    p.add_argument("--staged-file", action="append", metavar="NAME=PATH", help="compare API digest against this local asset; repeat for every expected name")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     if not a.tag.strip() or any(not name.strip() for name in a.expect) or len(set(a.expect)) != len(a.expect):
         p.error("tag and unique, nonempty expected asset names are required")
+    staged = None
+    if a.staged_file:
+        staged = {}
+        for mapping in a.staged_file:
+            name, separator, path = mapping.partition("=")
+            if not separator or not name or not path or name in staged:
+                p.error("--staged-file expects unique NAME=PATH mappings")
+            staged[name] = path
+        if set(staged) != set(a.expect):
+            p.error("--staged-file must map every expected name and no others")
     try:
         if a.snapshot == "-":
             release = json.load(sys.stdin)
         else:
             with open(a.snapshot, encoding="utf-8-sig") as source:
                 release = json.load(source)
-        result = check(release, a.tag, a.expect, a.require_draft)
+        result = check(release, a.tag, a.expect, a.require_draft, staged)
     except (OSError, ValueError) as err:
         p.exit(2, f"release-stock: {err}\n")
     if a.json:
